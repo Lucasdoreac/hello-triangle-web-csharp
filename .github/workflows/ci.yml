@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.405
+
+      - name: Run offline validator unit tests
+        run: python3 -B -m unittest discover -s scripts/ci -p 'test_*.py' -v
+
+      - name: Restore with the appropriate lock mode
+        shell: bash
+        run: |
+          if [ -f packages.lock.json ]; then
+            if ! dotnet restore LearnSilkNET.csproj --locked-mode --source https://api.nuget.org/v3/index.json --verbosity quiet > "$RUNNER_TEMP/restore.log" 2>&1; then
+              echo "locked restore failed; detailed output was withheld"
+              exit 1
+            fi
+            echo "lock_bootstrapped=false" >> "$GITHUB_OUTPUT"
+          else
+            if [ "$GITHUB_EVENT_NAME" != "pull_request" ] && [ "$GITHUB_REF" != "refs/heads/bootstrap-nuget-lock" ]; then
+              echo "lock bootstrap is allowed only on a pull request or bootstrap-nuget-lock"
+              exit 1
+            fi
+            if ! dotnet restore LearnSilkNET.csproj --use-lock-file --source https://api.nuget.org/v3/index.json --verbosity quiet > "$RUNNER_TEMP/restore.log" 2>&1; then
+              echo "lock bootstrap failed; detailed output was withheld"
+              exit 1
+            fi
+            echo "lock_bootstrapped=true" >> "$GITHUB_OUTPUT"
+          fi
+        id: restore
+
+      - name: Validate lock and log hashes
+        if: always() && steps.restore.outcome == 'success'
+        run: python3 -B scripts/ci/validate-nuget-lock.py packages.lock.json
+
+      - name: Record validated bootstrap lock bytes
+        if: steps.restore.outputs.lock_bootstrapped == 'true' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/bootstrap-nuget-lock')
+        run: python3 -B scripts/ci/validate-nuget-lock.py packages.lock.json --emit-base64
+
+      - name: Publish
+        run: dotnet publish LearnSilkNET.csproj --configuration Release --output "$RUNNER_TEMP/publish" --no-restore
+
+      - name: Validate published Blazor output
+        run: python3 -B scripts/ci/validate-blazor-publish.py "$RUNNER_TEMP/publish/wwwroot"
